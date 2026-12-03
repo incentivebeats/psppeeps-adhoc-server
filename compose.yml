@@ -18,8 +18,9 @@ services:
       ADHOC_CONTAINER: psppeeps-adhoc-server
       EXPORTER_PORT: "27314"
       LOG_TAIL: "5000"
+      DOCKER_SOCKET: /run/podman/podman.sock
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${XDG_RUNTIME_DIR}/podman/podman.sock:/run/podman/podman.sock:ro
     ports:
       - "127.0.0.1:27314:27314"
 

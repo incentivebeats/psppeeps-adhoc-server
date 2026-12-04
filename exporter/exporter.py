@@ -9,15 +9,33 @@ import struct
 import time
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import quote
-
+import ssl
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 DOCKER_SOCKET = os.environ.get("DOCKER_SOCKET", "/var/run/docker.sock")
 ADHOC_CONTAINER = os.environ.get("ADHOC_CONTAINER", "psppeeps-adhoc-server")
 EXPORTER_HOST = os.environ.get("EXPORTER_HOST", "0.0.0.0")
 EXPORTER_PORT = int(os.environ.get("EXPORTER_PORT", "27314"))
 LOG_TAIL = int(os.environ.get("LOG_TAIL", "5000"))
+EXPORTER_BACKEND = os.environ.get(
+    "EXPORTER_BACKEND", "podman"
+)
 
+K8S_API = "https://kubernetes.default.svc"
+K8S_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+K8S_NAMESPACE = os.environ.get(
+    "K8S_NAMESPACE", "psppeeps"
+)
+
+K8S_LABEL_SELECTOR = os.environ.get(
+    "K8S_LABEL_SELECTOR", "app=psppeeps-adhoc-server"
+)
+
+K8S_CONTAINER = os.environ.get(
+    "K8S_CONTAINER", "adhoc-server"
+)
 
 PRODUCTS = {
     "ULUS10410": {"game": "psp1", "region": "us", "title": "Phantasy Star Portable US"},
@@ -51,6 +69,8 @@ LEFT_RE = re.compile(
 REJECT_RE = re.compile(
     r"^Rejected non-Phantasy-Star-Portable product code (?P<product>[A-Z0-9]{9}) from (?P<ip>[0-9.]+)\."
 )
+
+K8S_ACTIVE_POD = None
 
 
 class ExporterState:
@@ -220,18 +240,118 @@ def labels_for_product(product):
         f'title="{label_escape(meta["title"])}"'
     )
 
+def kubernetes_find_pod():
+    query = urlencode({
+        "labelSelector": K8S_LABEL_SELECTOR
+    })
+
+    path = (
+        f"/api/v1/namespaces/{K8S_NAMESPACE}"
+        f"/pods?{query}"
+    )
+
+    pods = json.loads(kubernetes_get(path))
+
+    candidates = [
+        pod for pod in pods.get("items", [])
+        if not pod["metadata"].get("deletionTimestamp")
+        and pod.get("status", {}).get("phase") == "Running"
+    ]
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates,
+        key=lambda pod: pod["metadata"]["creationTimestamp"]
+    )
 
 def read_container_info():
-    body = docker_get(f"/containers/{quote(ADHOC_CONTAINER, safe='')}/json")
+    global K8S_ACTIVE_POD
+
+    if EXPORTER_BACKEND == "kubernetes":
+        K8S_ACTIVE_POD = None
+        pod = kubernetes_find_pod()
+
+        if pod is None:
+            return False, None, None
+
+        K8S_ACTIVE_POD = pod["metadata"]["name"]
+        statuses = pod.get("status", {}).get(
+            "containerStatuses", []
+        )
+
+        for status in statuses:
+            if status["name"] != K8S_CONTAINER:
+                continue
+
+            running = status.get("state", {}).get("running")
+
+            if running is None:
+                return False, None, None
+
+            started_at = running.get("startedAt")
+            started_epoch = parse_docker_time(started_at)
+
+            return True, started_at, started_epoch
+
+        return False, None, None
+
+    body = docker_get(
+        f"/containers/{quote(ADHOC_CONTAINER, safe='')}/json"
+    )
     info = json.loads(body.decode("utf-8"))
     state = info.get("State", {})
     running = bool(state.get("Running"))
     started_at = state.get("StartedAt")
     started_epoch = parse_docker_time(started_at)
+
     return running, started_at, started_epoch
 
+def kubernetes_get(path):
+    with open(f"{K8S_SA_DIR}/token") as f:
+        token = f.read().strip()
+
+    context = ssl.create_default_context(
+        cafile=f"{K8S_SA_DIR}/ca.crt"
+    )
+
+    request = Request(
+        f"{K8S_API}{path}",
+        headers={
+            "Authorization": f"Bearer {token}"
+        },
+        method="GET"
+    )
+
+    with urlopen(
+        request, context=context, timeout=5
+    ) as response:
+        return response.read()
 
 def read_container_logs_since(started_epoch):
+    if EXPORTER_BACKEND == "kubernetes":
+        if K8S_ACTIVE_POD is None:
+            return []
+
+        pod_name = K8S_ACTIVE_POD
+        query = urlencode({
+            "container": K8S_CONTAINER,
+            "timestamps": "true",
+            "tailLines": LOG_TAIL
+        })
+
+        path = (
+            f"/api/v1/namespaces/{K8S_NAMESPACE}"
+            f"/pods/{pod_name}/log?{query}"
+        )
+
+        body = kubernetes_get(path)
+
+        return body.decode(
+            "utf-8", errors="replace"
+        ).splitlines()
+
     since = int(started_epoch or (time.time() - 3600))
     path = (
         f"/containers/{quote(ADHOC_CONTAINER, safe='')}/logs"
@@ -239,8 +359,10 @@ def read_container_logs_since(started_epoch):
     )
     body = docker_get(path)
     body = demux_docker_stream(body)
-    return body.decode("utf-8", errors="replace").splitlines()
 
+    return body.decode(
+        "utf-8", errors="replace"
+    ).splitlines()
 
 def remember_line(line_id):
     if line_id in STATE.seen_lines:
